@@ -16,6 +16,7 @@
    <http://www.gnu.org/licenses/>.  */
 
 #include "dll/steam_networking_utils.h"
+#include "dll/steam_networking_sockets.h"
 
 void Steam_Networking_Utils::steam_callback(void *object, Common_Message *msg)
 {
@@ -363,6 +364,18 @@ bool Steam_Networking_Utils::SetConfigValue( ESteamNetworkingConfigValue eValue,
 {
     PRINT_DEBUG("TODO %i %i " "%" PRIdPTR " %i %p", eValue, eScopeType, scopeObj, eDataType, pArg);
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
+    if (eValue == k_ESteamNetworkingConfig_Callback_ConnectionStatusChanged &&
+        eScopeType == k_ESteamNetworkingConfig_Global &&
+        eDataType == k_ESteamNetworkingConfig_Ptr) {
+        void *raw_ptr = nullptr;
+        if (pArg) {
+            memcpy(&raw_ptr, pArg, sizeof(raw_ptr));
+        }
+        Steam_Networking_Sockets::set_global_status_changed_cb(
+            reinterpret_cast<FnSteamNetConnectionStatusChanged>(raw_ptr)
+        );
+        PRINT_DEBUG("Set global ConnectionStatusChanged callback = %p", raw_ptr);
+    }
     return true;
 }
 

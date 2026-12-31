@@ -17,6 +17,30 @@
 
 #include "dll/steam_networking_sockets.h"
 
+FnSteamNetConnectionStatusChanged Steam_Networking_Sockets::global_status_changed_cb = nullptr;
+
+void Steam_Networking_Sockets::set_global_status_changed_cb(FnSteamNetConnectionStatusChanged cb)
+{
+    global_status_changed_cb = cb;
+}
+
+FnSteamNetConnectionStatusChanged Steam_Networking_Sockets::get_global_status_changed_cb()
+{
+    return global_status_changed_cb;
+}
+
+FnSteamNetConnectionStatusChanged Steam_Networking_Sockets::extract_status_cb_from_options(int nOptions, const SteamNetworkingConfigValue_t *pOptions)
+{
+    if (!pOptions || nOptions <= 0) return nullptr;
+    for (int i = 0; i < nOptions; ++i) {
+        if (pOptions[i].m_eValue == k_ESteamNetworkingConfig_Callback_ConnectionStatusChanged &&
+            pOptions[i].m_eDataType == k_ESteamNetworkingConfig_Ptr) {
+            return reinterpret_cast<FnSteamNetConnectionStatusChanged>(pOptions[i].m_val.m_ptr);
+        }
+    }
+    return nullptr;
+}
+
 
 void Steam_Networking_Sockets::steam_callback(void *object, Common_Message *msg)
 {
@@ -79,7 +103,7 @@ unsigned long Steam_Networking_Sockets::get_socket_id()
     return socket_id;
 }
 
-HSteamNetConnection Steam_Networking_Sockets::new_connect_socket(SteamNetworkingIdentity remote_identity, int virtual_port, int real_port, enum connect_socket_status status, HSteamListenSocket listen_socket_id, HSteamNetConnection remote_id)
+HSteamNetConnection Steam_Networking_Sockets::new_connect_socket(SteamNetworkingIdentity remote_identity, int virtual_port, int real_port, enum connect_socket_status status, HSteamListenSocket listen_socket_id, HSteamNetConnection remote_id, FnSteamNetConnectionStatusChanged status_cb)
 {
     Connect_Socket socket = {};
     socket.remote_identity = remote_identity;
@@ -94,6 +118,7 @@ HSteamNetConnection Steam_Networking_Sockets::new_connect_socket(SteamNetworking
     socket.connect_request_last_sent = std::chrono::steady_clock::now();
     socket.connect_requests_sent = 0;
     socket.packet_send_counter = 1;
+    socket.status_changed_cb = status_cb;
 
     HSteamNetConnection socket_id = get_socket_id();
     if (socket_id == k_HSteamNetConnection_Invalid) ++socket_id;
@@ -162,7 +187,7 @@ shared_between_client_server* Steam_Networking_Sockets::get_shared_between_clien
     return sbcs;
 }
 
-HSteamListenSocket Steam_Networking_Sockets::new_listen_socket(int nSteamConnectVirtualPort, int real_port)
+HSteamListenSocket Steam_Networking_Sockets::new_listen_socket(int nSteamConnectVirtualPort, int real_port, FnSteamNetConnectionStatusChanged status_cb)
 {
     HSteamListenSocket socket_id = get_socket_id();
     if (socket_id == k_HSteamListenSocket_Invalid) ++socket_id;
@@ -176,6 +201,7 @@ HSteamListenSocket Steam_Networking_Sockets::new_listen_socket(int nSteamConnect
     listen_socket.virtual_port = nSteamConnectVirtualPort;
     listen_socket.real_port = real_port;
     listen_socket.created_by = steam_id;
+    listen_socket.status_changed_cb = status_cb;
     sbcs->listen_sockets.push_back(listen_socket);
     return socket_id;
 }
@@ -241,6 +267,17 @@ void Steam_Networking_Sockets::launch_callback(HSteamNetConnection m_hConn, enum
     data.m_eOldState = convert_status(old_status);
     set_steamnetconnectioninfo(connect_socket, &data.m_info);
     callbacks->addCBResult(data.k_iCallback, &data, sizeof(data));
+
+    FnSteamNetConnectionStatusChanged fn_cb = connect_socket->second.status_changed_cb;
+    if (!fn_cb) {
+        fn_cb = global_status_changed_cb;
+    }
+    if (fn_cb) {
+        Pending_Status_Callback pending{};
+        pending.fn_cb = fn_cb;
+        pending.data = data;
+        pending_status_callbacks.push_back(pending);
+    }
 }
 
 
@@ -346,7 +383,7 @@ HSteamListenSocket Steam_Networking_Sockets::CreateListenSocketIP( const SteamNe
 {
     PRINT_DEBUG_ENTRY();
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
-    return new_listen_socket(SNS_DISABLED_PORT, localAddress.m_port);
+    return new_listen_socket(SNS_DISABLED_PORT, localAddress.m_port, extract_status_cb_from_options(nOptions, pOptions));
 }
 
 /// Creates a connection and begins talking to a "server" over UDP at the
@@ -367,13 +404,12 @@ HSteamListenSocket Steam_Networking_Sockets::CreateListenSocketIP( const SteamNe
 /// distributed through some other out-of-band mechanism), you don't have any
 /// way of knowing who is actually on the other end, and thus are vulnerable to
 /// man-in-the-middle attacks.
-HSteamNetConnection Steam_Networking_Sockets::ConnectByIPAddress( const SteamNetworkingIPAddr &address )
+HSteamNetConnection Steam_Networking_Sockets::ConnectByIPAddress_Internal( const SteamNetworkingIPAddr &address, FnSteamNetConnectionStatusChanged status_cb )
 {
-    PRINT_DEBUG("old");
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
     SteamNetworkingIdentity ip_id{};
     ip_id.SetIPAddr(address);
-    HSteamNetConnection socket = new_connect_socket(ip_id, SNS_DISABLED_PORT, address.m_port);
+    HSteamNetConnection socket = new_connect_socket(ip_id, SNS_DISABLED_PORT, address.m_port, CONNECT_SOCKET_CONNECTING, k_HSteamListenSocket_Invalid, k_HSteamNetConnection_Invalid, status_cb);
     send_packet_new_connection(socket);
 
     // new_connect_socket() defaults status to CONNECT_SOCKET_CONNECTING, so passing
@@ -385,6 +421,12 @@ HSteamNetConnection Steam_Networking_Sockets::ConnectByIPAddress( const SteamNet
     return socket;
 }
 
+HSteamNetConnection Steam_Networking_Sockets::ConnectByIPAddress( const SteamNetworkingIPAddr &address )
+{
+    PRINT_DEBUG("old");
+    return ConnectByIPAddress_Internal(address, nullptr);
+}
+
 HSteamNetConnection Steam_Networking_Sockets::ConnectByIPAddress( const SteamNetworkingIPAddr *address )
 {
     PRINT_DEBUG("old1");
@@ -394,8 +436,7 @@ HSteamNetConnection Steam_Networking_Sockets::ConnectByIPAddress( const SteamNet
 HSteamNetConnection Steam_Networking_Sockets::ConnectByIPAddress( const SteamNetworkingIPAddr &address, int nOptions, const SteamNetworkingConfigValue_t *pOptions )
 {
     PRINT_DEBUG("%X", address.GetIPv4());
-    // TODO config options
-    return ConnectByIPAddress(address);
+    return ConnectByIPAddress_Internal(address, extract_status_cb_from_options(nOptions, pOptions));
 }
 
 /// Like CreateListenSocketIP, but clients will connect using ConnectP2P
@@ -418,9 +459,8 @@ HSteamListenSocket Steam_Networking_Sockets::CreateListenSocketP2P( int nVirtual
 HSteamListenSocket Steam_Networking_Sockets::CreateListenSocketP2P( int nVirtualPort, int nOptions, const SteamNetworkingConfigValue_t *pOptions )
 {
     PRINT_DEBUG("%i", nVirtualPort);
-    //TODO config options
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
-    return new_listen_socket(nVirtualPort, SNS_DISABLED_PORT);
+    return new_listen_socket(nVirtualPort, SNS_DISABLED_PORT, extract_status_cb_from_options(nOptions, pOptions));
 }
 
 /// Begin connecting to a server that is identified using a platform-specific identifier.
@@ -434,9 +474,8 @@ HSteamListenSocket Steam_Networking_Sockets::CreateListenSocketP2P( int nVirtual
 ///
 /// If you use this, you probably want to call ISteamNetworkingUtils::InitializeRelayNetworkAccess()
 /// when your app initializes
-HSteamNetConnection Steam_Networking_Sockets::ConnectP2P( const SteamNetworkingIdentity &identityRemote, int nVirtualPort )
+HSteamNetConnection Steam_Networking_Sockets::ConnectP2P_Internal( const SteamNetworkingIdentity &identityRemote, int nVirtualPort, FnSteamNetConnectionStatusChanged status_cb )
 {
-    PRINT_DEBUG("old %i", nVirtualPort);
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
 
     const SteamNetworkingIPAddr *ip = identityRemote.GetIPAddr();
@@ -451,7 +490,7 @@ HSteamNetConnection Steam_Networking_Sockets::ConnectP2P( const SteamNetworkingI
         return k_HSteamNetConnection_Invalid;
     }
 
-    HSteamNetConnection socket = new_connect_socket(identityRemote, nVirtualPort, SNS_DISABLED_PORT);
+    HSteamNetConnection socket = new_connect_socket(identityRemote, nVirtualPort, SNS_DISABLED_PORT, CONNECT_SOCKET_CONNECTING, k_HSteamListenSocket_Invalid, k_HSteamNetConnection_Invalid, status_cb);
     send_packet_new_connection(socket);
 
     // new_connect_socket() defaults status to CONNECT_SOCKET_CONNECTING, so passing
@@ -463,6 +502,12 @@ HSteamNetConnection Steam_Networking_Sockets::ConnectP2P( const SteamNetworkingI
     return socket;
 }
 
+HSteamNetConnection Steam_Networking_Sockets::ConnectP2P( const SteamNetworkingIdentity &identityRemote, int nVirtualPort )
+{
+    PRINT_DEBUG("old %i", nVirtualPort);
+    return ConnectP2P_Internal(identityRemote, nVirtualPort, nullptr);
+}
+
 HSteamNetConnection Steam_Networking_Sockets::ConnectP2P( const SteamNetworkingIdentity *identityRemote, int nVirtualPort )
 {
     PRINT_DEBUG("old1");
@@ -472,8 +517,7 @@ HSteamNetConnection Steam_Networking_Sockets::ConnectP2P( const SteamNetworkingI
 HSteamNetConnection Steam_Networking_Sockets::ConnectP2P( const SteamNetworkingIdentity &identityRemote, int nVirtualPort, int nOptions, const SteamNetworkingConfigValue_t *pOptions )
 {
     PRINT_DEBUG("%i", nVirtualPort);
-    //TODO config options
-    return ConnectP2P(identityRemote, nVirtualPort);
+    return ConnectP2P_Internal(identityRemote, nVirtualPort, extract_status_cb_from_options(nOptions, pOptions));
 }
 
 /// Creates a connection and begins talking to a remote destination.  The remote host
@@ -2203,6 +2247,7 @@ void Steam_Networking_Sockets::RunCallbacks( ISteamNetworkingSocketsCallbacks *p
 void Steam_Networking_Sockets::RunCallbacks()
 {
     // PRINT_DEBUG_ENTRY();
+    std::lock_guard<std::recursive_mutex> lock(global_mutex);
 
     //TODO: timeout unaccepted connections after a few seconds or so
     auto current_time = std::chrono::steady_clock::now();
@@ -2215,6 +2260,16 @@ void Steam_Networking_Sockets::RunCallbacks()
         }
 
         ++socket_conn;
+    }
+
+    for (int pass = 0; pass < 16 && !pending_status_callbacks.empty(); ++pass) {
+        std::vector<Pending_Status_Callback> to_dispatch;
+        to_dispatch.swap(pending_status_callbacks);
+        for (auto &item : to_dispatch) {
+            if (item.fn_cb) {
+                item.fn_cb(&item.data);
+            }
+        }
     }
 }
 
@@ -2257,7 +2312,7 @@ void Steam_Networking_Sockets::Callback(Common_Message *msg)
                 if (connect_socket == sbcs->connect_sockets.end()) {
                     SteamNetworkingIdentity identity;
                     identity.SetSteamID64(msg->source_id());
-                    HSteamNetConnection new_connection = new_connect_socket(identity, virtual_port, real_port, CONNECT_SOCKET_NOT_ACCEPTED, conn->socket_id, static_cast<HSteamNetConnection>(msg->networking_sockets().connection_id_from()));
+                    HSteamNetConnection new_connection = new_connect_socket(identity, virtual_port, real_port, CONNECT_SOCKET_NOT_ACCEPTED, conn->socket_id, static_cast<HSteamNetConnection>(msg->networking_sockets().connection_id_from()), conn->status_changed_cb);
                     launch_callback(new_connection, CONNECT_SOCKET_NO_CONNECTION);
                 }
             }
