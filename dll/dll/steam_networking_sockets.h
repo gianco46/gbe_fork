@@ -27,6 +27,7 @@ struct Listen_Socket {
     int real_port{};
 
     CSteamID created_by{};
+    FnSteamNetConnectionStatusChanged status_changed_cb{};
 };
 
 enum connect_socket_status {
@@ -64,6 +65,7 @@ struct Connect_Socket {
 
     std::chrono::steady_clock::time_point connect_request_last_sent{};
     unsigned connect_requests_sent{};
+    FnSteamNetConnectionStatusChanged status_changed_cb{};
 };
 
 struct shared_between_client_server {
@@ -97,6 +99,13 @@ public ISteamNetworkingSockets
 
     std::string version{};
 
+    struct Pending_Status_Callback {
+        FnSteamNetConnectionStatusChanged fn_cb{};
+        SteamNetConnectionStatusChangedCallback_t data{};
+    };
+    std::vector<Pending_Status_Callback> pending_status_callbacks{};
+    static FnSteamNetConnectionStatusChanged global_status_changed_cb;
+
     static const int SNS_DISABLED_PORT = -1;
 
     static void steam_callback(void *object, Common_Message *msg);
@@ -108,12 +117,15 @@ public ISteamNetworkingSockets
 
     static unsigned long get_socket_id();
 
-    HSteamNetConnection new_connect_socket(SteamNetworkingIdentity remote_identity, int virtual_port, int real_port, enum connect_socket_status status=CONNECT_SOCKET_CONNECTING, HSteamListenSocket listen_socket_id=k_HSteamListenSocket_Invalid, HSteamNetConnection remote_id=k_HSteamNetConnection_Invalid);
+    HSteamNetConnection new_connect_socket(SteamNetworkingIdentity remote_identity, int virtual_port, int real_port, enum connect_socket_status status=CONNECT_SOCKET_CONNECTING, HSteamListenSocket listen_socket_id=k_HSteamListenSocket_Invalid, HSteamNetConnection remote_id=k_HSteamNetConnection_Invalid, FnSteamNetConnectionStatusChanged status_cb=nullptr);
     struct Listen_Socket *get_connection_socket(HSteamListenSocket id);
 
     bool send_packet_new_connection(HSteamNetConnection m_hConn);
 
-    HSteamListenSocket new_listen_socket(int nSteamConnectVirtualPort, int real_port);
+    HSteamListenSocket new_listen_socket(int nSteamConnectVirtualPort, int real_port, FnSteamNetConnectionStatusChanged status_cb=nullptr);
+    static FnSteamNetConnectionStatusChanged extract_status_cb_from_options(int nOptions, const SteamNetworkingConfigValue_t *pOptions);
+    HSteamNetConnection ConnectByIPAddress_Internal(const SteamNetworkingIPAddr &address, FnSteamNetConnectionStatusChanged status_cb);
+    HSteamNetConnection ConnectP2P_Internal(const SteamNetworkingIdentity &identityRemote, int nVirtualPort, FnSteamNetConnectionStatusChanged status_cb);
 
     ESteamNetworkingConnectionState convert_status(enum connect_socket_status old_status);
 
@@ -133,6 +145,9 @@ public:
     void set_version(const std::string &version);
 
     shared_between_client_server *get_shared_between_client_server();
+
+    static void set_global_status_changed_cb(FnSteamNetConnectionStatusChanged cb);
+    static FnSteamNetConnectionStatusChanged get_global_status_changed_cb();
 
 
     /// Creates a "server" socket that listens for clients to connect to, either by calling
